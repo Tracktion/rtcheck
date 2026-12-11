@@ -102,6 +102,14 @@ void my_unsafe_function()
 ```
 This will then get logged if called whilst a `rtc::realtime_context` is alive.
 
+## Allowing known calls
+If some violations are known and accepted, such as an uncontended lock taken by a framework around every process call, you can allow a function when it's called by a particular caller instead of disabling that check for the whole thread:
+```c++
+rtc::allow_call ("pthread_mutex_lock",   "juce::JuceVST3Component::process");
+rtc::allow_call ("pthread_mutex_unlock", "juce::JuceVST3Component::process");
+```
+The caller is a substring of the demangled function name, and is searched for in the nearest `max_depth` frames above the unsafe call (4 by default, to allow for helpers like lock guards in between). Callers are found with `dladdr`, without building a full stack trace, so only functions whose symbols are visible can be matched: calls from stripped binaries or hidden symbols are reported as usual. `rtc::clear_allowed_calls()` removes them all.
+
 ## Error Modes
 There are two currently supported error modes
 - Exit with error code 1 (default)

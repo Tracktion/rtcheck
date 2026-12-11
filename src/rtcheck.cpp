@@ -6,6 +6,9 @@
 #include <iostream>
 #include <numeric>
 #include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
 #include <execinfo.h>
 #include <regex>
 
@@ -208,6 +211,8 @@ bool is_real_time_context()
     return get_realtime_context_state().is_realtime_context();
 }
 
+bool is_call_allowed (std::string_view function_name);
+
 void log_function_if_realtime_context (const char* function_name)
 {
     if (! has_initialised)
@@ -222,6 +227,9 @@ void log_function_if_realtime_context (const char* function_name)
 
     if (name.starts_with (wrap_prefix))
         name = name.substr (wrap_prefix.length());
+
+    if (is_call_allowed (name))
+        return;
 
     std::cerr << "Real-time violation: intercepted call to real-time unsafe function " << name << " in real-time context! Stack trace:\n" << get_stacktrace() << std::endl;
 
@@ -291,6 +299,98 @@ void set_error_mode (error_mode em)
 error_mode get_error_mode()
 {
     return get_error_mode_flag().load (std::memory_order_acquire);
+}
+
+//==============================================================================
+struct allowed_call
+{
+    std::string function_name, caller;
+    int max_depth;
+};
+
+struct allowed_calls_state
+{
+    std::mutex mutex;
+    std::vector<allowed_call> calls;
+    std::atomic<bool> empty { true };
+};
+
+allowed_calls_state& get_allowed_calls_state()
+{
+    static allowed_calls_state state;
+    return state;
+}
+
+void allow_call (const char* function_name, const char* caller, int max_depth)
+{
+    auto& state = get_allowed_calls_state();
+    std::scoped_lock sl (state.mutex);
+    state.calls.push_back ({ function_name, caller, max_depth });
+    state.empty = false;
+}
+
+void clear_allowed_calls()
+{
+    auto& state = get_allowed_calls_state();
+    std::scoped_lock sl (state.mutex);
+    state.calls.clear();
+    state.empty = true;
+}
+
+/** Returns the demangled names of the callers of the intercepted function,
+    innermost first, skipping the frames inside rtcheck itself.
+*/
+std::vector<std::string> get_callers (int max_depth)
+{
+    void* stack[64];
+    const auto num_frames = backtrace (stack, 64);
+
+    Dl_info own_info;
+    const auto own_base = dladdr (reinterpret_cast<void*> (&get_callers), &own_info) != 0 ? own_info.dli_fbase : nullptr;
+
+    std::vector<std::string> callers;
+    int i = 0;
+
+    for (Dl_info info; i < num_frames && dladdr (stack[i], &info) != 0 && info.dli_fbase == own_base;)
+        ++i;
+
+    for (; i < num_frames && (int) callers.size() < max_depth; ++i)
+    {
+        Dl_info info;
+
+        if (dladdr (stack[i], &info) != 0 && info.dli_sname != nullptr)
+            callers.push_back (demangle (info.dli_sname));
+        else
+            callers.emplace_back();
+    }
+
+    return callers;
+}
+
+bool is_call_allowed (std::string_view function_name)
+{
+    auto& state = get_allowed_calls_state();
+
+    if (state.empty)
+        return false;
+
+    std::scoped_lock sl (state.mutex);
+    std::vector<std::string> callers;
+
+    for (const auto& call : state.calls)
+    {
+        if (call.function_name != function_name)
+            continue;
+
+        if ((int) callers.size() < call.max_depth)
+            callers = get_callers (call.max_depth);
+
+        for (int i = 0; i < std::min ((int) callers.size(), call.max_depth); ++i)
+            if (callers[(size_t) i].find (call.caller) != std::string::npos)
+                return true;
+    }
+
+    return false;
 }
 }
 
