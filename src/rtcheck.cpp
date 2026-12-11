@@ -6,6 +6,7 @@
 #include <iostream>
 #include <numeric>
 #include <atomic>
+#include <mutex>
 #include <execinfo.h>
 #include <regex>
 
@@ -208,6 +209,8 @@ bool is_real_time_context()
     return get_realtime_context_state().is_realtime_context();
 }
 
+std::pair<error_handler, void*> get_error_handler();
+
 void log_function_if_realtime_context (const char* function_name)
 {
     if (! has_initialised)
@@ -223,7 +226,17 @@ void log_function_if_realtime_context (const char* function_name)
     if (name.starts_with (wrap_prefix))
         name = name.substr (wrap_prefix.length());
 
-    std::cerr << "Real-time violation: intercepted call to real-time unsafe function " << name << " in real-time context! Stack trace:\n" << get_stacktrace() << std::endl;
+    const auto stack_trace = get_stacktrace();
+
+    if (auto [handler, user_data] = get_error_handler(); handler != nullptr)
+    {
+        const std::string name_string (name);
+        handler ({ name_string.c_str(), stack_trace.c_str() }, user_data);
+    }
+    else
+    {
+        std::cerr << "Real-time violation: intercepted call to real-time unsafe function " << name << " in real-time context! Stack trace:\n" << stack_trace << std::endl;
+    }
 
     if (get_error_mode() == error_mode::exit)
         std::exit (1);
@@ -291,6 +304,34 @@ void set_error_mode (error_mode em)
 error_mode get_error_mode()
 {
     return get_error_mode_flag().load (std::memory_order_acquire);
+}
+
+struct error_handler_state
+{
+    std::mutex mutex;
+    error_handler handler = nullptr;
+    void* user_data = nullptr;
+};
+
+error_handler_state& get_error_handler_state()
+{
+    static error_handler_state state;
+    return state;
+}
+
+void set_error_handler (error_handler handler, void* user_data)
+{
+    auto& state = get_error_handler_state();
+    std::scoped_lock sl (state.mutex);
+    state.handler = handler;
+    state.user_data = user_data;
+}
+
+std::pair<error_handler, void*> get_error_handler()
+{
+    auto& state = get_error_handler_state();
+    std::scoped_lock sl (state.mutex);
+    return { state.handler, state.user_data };
 }
 }
 
