@@ -9,6 +9,11 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <ranges>
+#include <span>
 #include <execinfo.h>
 #include <regex>
 
@@ -337,33 +342,36 @@ void clear_allowed_calls()
     state.empty = true;
 }
 
-/** Returns the demangled names of the callers of the intercepted function,
+/** Returns the base address of the binary containing the given address. */
+void* get_binary_base (void* address)
+{
+    Dl_info info;
+    return dladdr (address, &info) != 0 ? info.dli_fbase : nullptr;
+}
+
+/** Returns the demangled name of the function containing the given address,
+    or an empty string if its symbol isn't visible.
+*/
+std::string get_function_name (void* address)
+{
+    Dl_info info;
+    return dladdr (address, &info) != 0 && info.dli_sname != nullptr ? demangle (info.dli_sname) : std::string();
+}
+
+/** Returns the names of the nearest callers of the intercepted function,
     innermost first, skipping the frames inside rtcheck itself.
 */
 std::vector<std::string> get_callers (int max_depth)
 {
-    void* stack[64];
-    const auto num_frames = backtrace (stack, 64);
+    std::array<void*, 64> stack;
+    const auto frames = std::span (stack.data(), (size_t) backtrace (stack.data(), (int) stack.size()));
 
-    Dl_info own_info;
-    const auto own_base = dladdr (reinterpret_cast<void*> (&get_callers), &own_info) != 0 ? own_info.dli_fbase : nullptr;
+    const auto rtcheck_base = get_binary_base (reinterpret_cast<void*> (&get_callers));
+    const auto first_caller = std::ranges::find_if_not (frames, [&] (void* frame) { return get_binary_base (frame) == rtcheck_base; });
 
     std::vector<std::string> callers;
-    int i = 0;
-
-    for (Dl_info info; i < num_frames && dladdr (stack[i], &info) != 0 && info.dli_fbase == own_base;)
-        ++i;
-
-    for (; i < num_frames && (int) callers.size() < max_depth; ++i)
-    {
-        Dl_info info;
-
-        if (dladdr (stack[i], &info) != 0 && info.dli_sname != nullptr)
-            callers.push_back (demangle (info.dli_sname));
-        else
-            callers.emplace_back();
-    }
-
+    std::ranges::transform (std::ranges::subrange (first_caller, frames.end()) | std::views::take (max_depth),
+                            std::back_inserter (callers), get_function_name);
     return callers;
 }
 
@@ -375,22 +383,19 @@ bool is_call_allowed (std::string_view function_name)
         return false;
 
     std::scoped_lock sl (state.mutex);
-    std::vector<std::string> callers;
+    std::vector<std::string> callers;   // Only looked up if a call's function matches
 
-    for (const auto& call : state.calls)
+    return std::ranges::any_of (state.calls, [&] (const allowed_call& call)
     {
         if (call.function_name != function_name)
-            continue;
+            return false;
 
-        if ((int) callers.size() < call.max_depth)
+        if (callers.size() < (size_t) call.max_depth)
             callers = get_callers (call.max_depth);
 
-        for (int i = 0; i < std::min ((int) callers.size(), call.max_depth); ++i)
-            if (callers[(size_t) i].find (call.caller) != std::string::npos)
-                return true;
-    }
-
-    return false;
+        return std::ranges::any_of (callers | std::views::take (call.max_depth),
+                                    [&] (const std::string& caller) { return caller.find (call.caller) != std::string::npos; });
+    });
 }
 }
 
