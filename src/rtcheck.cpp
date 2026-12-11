@@ -6,6 +6,14 @@
 #include <iostream>
 #include <numeric>
 #include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <ranges>
+#include <span>
 #include <execinfo.h>
 #include <regex>
 
@@ -208,6 +216,8 @@ bool is_real_time_context()
     return get_realtime_context_state().is_realtime_context();
 }
 
+bool is_call_allowed (std::string_view function_name);
+
 void log_function_if_realtime_context (const char* function_name)
 {
     if (! has_initialised)
@@ -222,6 +232,9 @@ void log_function_if_realtime_context (const char* function_name)
 
     if (name.starts_with (wrap_prefix))
         name = name.substr (wrap_prefix.length());
+
+    if (is_call_allowed (name))
+        return;
 
     std::cerr << "Real-time violation: intercepted call to real-time unsafe function " << name << " in real-time context! Stack trace:\n" << get_stacktrace() << std::endl;
 
@@ -291,6 +304,98 @@ void set_error_mode (error_mode em)
 error_mode get_error_mode()
 {
     return get_error_mode_flag().load (std::memory_order_acquire);
+}
+
+//==============================================================================
+struct allowed_call
+{
+    std::string function_name, caller;
+    int max_depth;
+};
+
+struct allowed_calls_state
+{
+    std::mutex mutex;
+    std::vector<allowed_call> calls;
+    std::atomic<bool> empty { true };
+};
+
+allowed_calls_state& get_allowed_calls_state()
+{
+    static allowed_calls_state state;
+    return state;
+}
+
+void allow_call (const char* function_name, const char* caller, int max_depth)
+{
+    auto& state = get_allowed_calls_state();
+    std::scoped_lock sl (state.mutex);
+    state.calls.push_back ({ function_name, caller, max_depth });
+    state.empty = false;
+}
+
+void clear_allowed_calls()
+{
+    auto& state = get_allowed_calls_state();
+    std::scoped_lock sl (state.mutex);
+    state.calls.clear();
+    state.empty = true;
+}
+
+/** Returns the base address of the binary containing the given address. */
+void* get_binary_base (void* address)
+{
+    Dl_info info;
+    return dladdr (address, &info) != 0 ? info.dli_fbase : nullptr;
+}
+
+/** Returns the demangled name of the function containing the given address,
+    or an empty string if its symbol isn't visible.
+*/
+std::string get_function_name (void* address)
+{
+    Dl_info info;
+    return dladdr (address, &info) != 0 && info.dli_sname != nullptr ? demangle (info.dli_sname) : std::string();
+}
+
+/** Returns the names of the nearest callers of the intercepted function,
+    innermost first, skipping the frames inside rtcheck itself.
+*/
+std::vector<std::string> get_callers (int max_depth)
+{
+    std::array<void*, 64> stack;
+    const auto frames = std::span (stack.data(), (size_t) backtrace (stack.data(), (int) stack.size()));
+
+    const auto rtcheck_base = get_binary_base (reinterpret_cast<void*> (&get_callers));
+    const auto first_caller = std::ranges::find_if_not (frames, [&] (void* frame) { return get_binary_base (frame) == rtcheck_base; });
+
+    std::vector<std::string> callers;
+    std::ranges::transform (std::ranges::subrange (first_caller, frames.end()) | std::views::take (max_depth),
+                            std::back_inserter (callers), get_function_name);
+    return callers;
+}
+
+bool is_call_allowed (std::string_view function_name)
+{
+    auto& state = get_allowed_calls_state();
+
+    if (state.empty)
+        return false;
+
+    std::scoped_lock sl (state.mutex);
+    std::vector<std::string> callers;   // Only looked up if a call's function matches
+
+    return std::ranges::any_of (state.calls, [&] (const allowed_call& call)
+    {
+        if (call.function_name != function_name)
+            return false;
+
+        if (callers.size() < (size_t) call.max_depth)
+            callers = get_callers (call.max_depth);
+
+        return std::ranges::any_of (callers | std::views::take (call.max_depth),
+                                    [&] (const std::string& caller) { return caller.find (call.caller) != std::string::npos; });
+    });
 }
 }
 

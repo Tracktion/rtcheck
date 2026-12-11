@@ -64,6 +64,33 @@ namespace rtc
     /** Returns the global error detection mode. */
     error_mode get_error_mode();
 
+    //==============================================================================
+    /** Allows calls to a real-time unsafe function when they're made by a given
+        caller, so known and accepted violations aren't reported. For example, to
+        allow the uncontended lock JUCE's VST3 wrapper takes around each process call:
+        @code
+        rtc::allow_call ("pthread_mutex_lock",   "juce::JuceVST3Component::process");
+        rtc::allow_call ("pthread_mutex_unlock", "juce::JuceVST3Component::process");
+        @endcode
+
+        @param function_name    The unsafe function, as it's named in violations,
+                                e.g. "malloc" or "pthread_mutex_lock".
+        @param caller           A substring of the demangled name of the calling
+                                function, e.g. "juce::JuceVST3Component::process".
+        @param max_depth        How many frames above the unsafe call to search for
+                                the caller. This allows for helpers in between, such
+                                as lock guards or system library functions, without
+                                allowing everything further up the stack.
+
+        Callers are found without building a full stack trace, but only functions
+        whose names are visible to dladdr can be matched (e.g. not those in stripped
+        binaries, or hidden symbols on Linux). Unmatched calls are reported as usual.
+     */
+    void allow_call (const char* function_name, const char* caller, int max_depth = 4);
+
+    /** Removes all the calls added with allow_call(). */
+    void clear_allowed_calls();
+
 
     //==============================================================================
     //==============================================================================
