@@ -117,6 +117,19 @@ You can change between these globally using the following function:
 */
 void set_error_mode (error_mode);
 ```
+
+## Error Handler
+By default a violation is logged to `std::cerr`. To handle violations yourself (e.g. to fail a test with the violation's details, or to route it to your own log), set an error handler:
+```c++
+void on_violation (const rtc::violation& v, void* user_data)
+{
+    // v.function_name and v.stack_trace are only valid during this call
+    static_cast<my_test*> (user_data)->record_failure (v.function_name, v.stack_trace);
+}
+
+rtc::set_error_handler (on_violation, &test);
+```
+The handler is called instead of the default logging, on the thread that made the violating call, inside a `non_realtime_context` so it can allocate or lock safely. Once it returns, the current error mode is applied as usual: combine it with `error_mode::cont` to record violations and keep running, or leave the default `error_mode::exit` to still exit. Pass `nullptr` to restore the default logging.
 ---
 # Notes:
 ## Features

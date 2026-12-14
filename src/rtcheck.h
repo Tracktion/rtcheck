@@ -64,6 +64,30 @@ namespace rtc
     /** Returns the global error detection mode. */
     error_mode get_error_mode();
 
+    //==============================================================================
+    /** Describes a detected real-time violation. */
+    struct violation
+    {
+        const char* function_name;  /// The real-time unsafe function that was called
+        const char* stack_trace;    /// A symbolicated stack trace of the call
+    };
+
+    /** A function called when a real-time violation is detected. */
+    using error_handler = void (*) (const violation&, void* user_data);
+
+    /** Sets a global function to be called when a real-time violation is detected,
+        in place of the default logging to std::cerr. Pass nullptr to restore the
+        default logging.
+
+        The handler is called on the thread that made the violating call, inside a
+        non_realtime_context, so it may allocate, lock etc. without causing further
+        violations. After it returns, the current error_mode is applied as normal, so
+        with error_mode::exit the program still exits, and with error_mode::cont
+        execution continues. The strings in the violation are only valid for the
+        duration of the call.
+    */
+    void set_error_handler (error_handler, void* user_data = nullptr);
+
 
     //==============================================================================
     //==============================================================================
